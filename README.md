@@ -1,6 +1,6 @@
 # MediCare Hospital Management
 
-A local-only Flask application for patient accounts, doctor workflows, appointments, medical records, administration, billing, and reports. It uses SQLite and is intended to run from the VS Code terminal on Windows.
+A Flask application for patient accounts, doctor workflows, appointments, medical records, administration, billing, and reports. SQLite remains the default for local development; PostgreSQL is supported for deployment.
 
 ## Features
 
@@ -27,6 +27,12 @@ $env:DATABASE_URL = 'sqlite:///medicare.db'
 ```
 
 The server listens only on `http://127.0.0.1:5000`. Keep the same terminal open while using the app. A newly generated secret key invalidates existing sessions when the server restarts; sign in again after restarting.
+
+### Deploying on Render
+
+Set `DATABASE_URL` to the Render PostgreSQL connection URL and set `SECRET_KEY` to a long, unique secret. Render's `RENDER=true` environment setting enables Secure session and remember cookies by default; `SESSION_COOKIE_SECURE` and `REMEMBER_COOKIE_SECURE` can explicitly override that behavior. Keep both enabled for public HTTPS deployment. Use `gunicorn run:app` as the start command. Apply the existing additive migrations as needed for the PostgreSQL schema; the SQLite `backup-db`, `restore-db`, and `verify-db` commands do not operate on PostgreSQL.
+
+The configured PostgreSQL URL may use `postgres://` or `postgresql://`; the application selects the installed psycopg 3 driver for those URLs.
 
 For a new local database only, create its tables once before starting the server:
 
@@ -111,7 +117,7 @@ The original `instance\medicare.db` remains untouched. Restore destinations must
 
 ## Notes
 
-- This is an educational, local-only application and is not certified for clinical or regulated use. It does not configure hosting, public network access, or cloud services.
+- This is an educational application and is not certified for clinical or regulated use. Hosting configuration does not make it certified for regulated use.
 - Appointment times are stored as naive server-local timestamps; configure the server to the hospital's timezone. Doctors configure working days, hours, breaks, and appointment lengths from their Availability page; admins can manage availability from Doctor Management.
 - Billing creates numbered invoices with consultation fees, service charges, discounts, recorded partial/full payments, and patient-visible payment history. It does not collect card details or process online payments.
-- Session cookies are HTTP-only and SameSite=Lax. The Secure cookie flag is disabled because the local development server uses loopback HTTP; do not expose this server to a public network.
+- Session cookies are HTTP-only and SameSite=Lax. Secure cookies default off locally and on in a Render production environment; keep them enabled when serving the application over HTTPS.

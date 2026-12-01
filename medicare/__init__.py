@@ -12,13 +12,15 @@ from flask import Flask, current_app, render_template, request
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
 
-from config import Config
+from config import Config, is_production_environment
 from medicare.extensions import csrf, db, login_manager
 
 
 def _local_sqlite_path():
     if db.engine.dialect.name != "sqlite":
-        raise click.ClickException("Only a local SQLite database is supported.")
+        raise click.ClickException(
+            "The backup-db, restore-db, and verify-db commands are SQLite-only."
+        )
     database = db.engine.url.database
     if not database or database == ":memory:":
         raise click.ClickException("A file-backed SQLite database is required.")
@@ -86,16 +88,42 @@ def create_app(test_config=None):
     app.config["DEBUG"] = os.environ.get("FLASK_DEBUG", "0") == "1"
     if test_config:
         app.config.update(test_config)
+    production = is_production_environment(app.config)
     if not app.config.get("SECRET_KEY"):
+        if production:
+            raise RuntimeError(
+                "SECRET_KEY must be set when running in production."
+            )
         app.config["SECRET_KEY"] = secrets.token_hex(32)
     database_url = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
-    if database_url.get_backend_name() != "sqlite":
-        raise RuntimeError("MediCare is configured for local SQLite only.")
-    database_path = database_url.database
-    if not app.config.get("TESTING") and database_path in (None, "", ":memory:"):
-        raise RuntimeError("MediCare requires a local, file-backed SQLite database.")
-    if os.name == "nt" and database_path and str(database_path).startswith(("\\\\", "//")):
-        raise RuntimeError("MediCare database files must be on a local Windows drive.")
+    if (
+        database_url.get_backend_name() in {"postgres", "postgresql"}
+        and database_url.drivername in {"postgres", "postgresql"}
+    ):
+        database_url = database_url.set(drivername="postgresql+psycopg")
+        app.config["SQLALCHEMY_DATABASE_URI"] = database_url.render_as_string(
+            hide_password=False
+        )
+    if database_url.get_backend_name() == "sqlite":
+        database_path = database_url.database
+        if not app.config.get("TESTING") and database_path in (None, "", ":memory:"):
+            raise RuntimeError(
+                "MediCare requires a local, file-backed SQLite database."
+            )
+        if (
+            os.name == "nt"
+            and database_path
+            and str(database_path).startswith(("\\\\", "//"))
+        ):
+            raise RuntimeError(
+                "MediCare database files must be on a local Windows drive."
+            )
+    for cookie_setting in ("SESSION_COOKIE_SECURE", "REMEMBER_COOKIE_SECURE"):
+        if (
+            cookie_setting not in (test_config or {})
+            and cookie_setting not in os.environ
+        ):
+            app.config[cookie_setting] = production
     app.logger.setLevel(logging.INFO)
 
     os.makedirs(app.instance_path, exist_ok=True)
@@ -300,22 +328,27 @@ def create_app(test_config=None):
                 db.session.execute(
                     text(
                         "ALTER TABLE department "
-                        "ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"
+                        "ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE"
                     )
                 )
 
-            index_names = set(
-                db.session.execute(
-                    text(
-                        "SELECT name FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'department'"
-                    )
-                ).scalars()
+            inspector = inspect(db.engine)
+            index_exists = (
+                False
+                if db.engine.dialect.name == "sqlite"
+                else inspector.has_index(
+                    "department", index_name="uq_department_name_nocase"
+                )
             )
-            if "uq_department_name_nocase" not in index_names:
+            if not index_exists:
+                if db.engine.dialect.name == "sqlite":
+                    create_index_if_missing = "IF NOT EXISTS "
+                else:
+                    create_index_if_missing = ""
                 db.session.execute(
                     text(
-                        "CREATE UNIQUE INDEX uq_department_name_nocase "
+                        "CREATE UNIQUE INDEX "
+                        f"{create_index_if_missing}uq_department_name_nocase "
                         "ON department (lower(name))"
                     )
                 )

@@ -35,7 +35,7 @@ class Department(db.Model):
     name = db.Column(db.String(100), unique=True, nullable=False)
     description = db.Column(db.String(500))
     is_active = db.Column(
-        db.Boolean, nullable=False, default=True, server_default="1"
+        db.Boolean, nullable=False, default=True, server_default=db.text("true")
     )
     doctors = db.relationship("Doctor", back_populates="department")
     __table_args__ = (

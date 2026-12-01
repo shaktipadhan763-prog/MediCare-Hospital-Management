@@ -819,6 +819,18 @@ def _decimal_amount(value):
     return Decimal(str(value or 0))
 
 
+def _monthly_revenue_expression(dialect_name):
+    if dialect_name == "sqlite":
+        return func.strftime("%Y-%m", Payment.received_at)
+    if dialect_name == "postgresql":
+        return func.to_char(Payment.received_at, "YYYY-MM")
+    if dialect_name == "mysql":
+        return func.date_format(Payment.received_at, "%Y-%m")
+    raise RuntimeError(
+        f"Monthly revenue reports do not support the {dialect_name} database dialect."
+    )
+
+
 def _build_analytics(start_date, end_date):
     start_at = datetime.combine(start_date, time.min)
     end_exclusive = datetime.combine(end_date + timedelta(days=1), time.min)
@@ -924,11 +936,7 @@ def _build_analytics(start_date, end_date):
         for row in department_rows
     ]
 
-    payment_month_expression = (
-        func.strftime("%Y-%m", Payment.received_at)
-        if db.engine.dialect.name == "sqlite"
-        else func.date_format(Payment.received_at, "%Y-%m")
-    )
+    payment_month_expression = _monthly_revenue_expression(db.engine.dialect.name)
     revenue_rows = (
         db.session.query(
             payment_month_expression.label("month"),

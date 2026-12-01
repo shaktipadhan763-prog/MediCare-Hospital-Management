@@ -9,6 +9,7 @@ from pathlib import Path
 
 from flask import abort
 from medicare import create_app
+from medicare.admin import _monthly_revenue_expression
 from medicare.extensions import db
 from medicare.models import (
     Appointment,
@@ -23,6 +24,9 @@ from medicare.models import (
     Prescription,
     User,
 )
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateColumn
 
 
 class MediCareWorkflowTests(unittest.TestCase):
@@ -223,14 +227,73 @@ class MediCareWorkflowTests(unittest.TestCase):
                 self.assertNotIn(b"test-only sentinel", response.data)
         self.assertNotIn(b"RuntimeError", response.data)
 
-    def test_app_rejects_non_sqlite_database_configuration(self):
-        with self.assertRaisesRegex(RuntimeError, "local SQLite only"):
+    def test_app_accepts_postgresql_database_configuration(self):
+        app = create_app(
+            {
+                "TESTING": True,
+                "SQLALCHEMY_DATABASE_URI": (
+                    "postgresql://user:password@localhost/medicare"
+                ),
+                "SECRET_KEY": "postgres-test-key",
+            }
+        )
+        try:
+            with app.app_context():
+                self.assertEqual(db.engine.dialect.name, "postgresql")
+                self.assertTrue(
+                    app.config["SQLALCHEMY_DATABASE_URI"].startswith(
+                        "postgresql+psycopg://"
+                    )
+                )
+        finally:
+            with app.app_context():
+                db.engine.dispose()
+
+    def test_production_requires_secret_key_and_enables_secure_cookies(self):
+        with self.assertRaisesRegex(RuntimeError, "SECRET_KEY must be set"):
             create_app(
                 {
                     "TESTING": True,
-                    "SQLALCHEMY_DATABASE_URI": "mysql+pymysql://localhost/medicare",
+                    "ENVIRONMENT": "production",
+                    "SECRET_KEY": None,
+                    "SQLALCHEMY_DATABASE_URI": "sqlite://",
                 }
             )
+
+        app = create_app(
+            {
+                "TESTING": True,
+                "ENVIRONMENT": "production",
+                "SECRET_KEY": "production-test-key",
+                "SQLALCHEMY_DATABASE_URI": "sqlite://",
+            }
+        )
+        self.assertTrue(app.config["SESSION_COOKIE_SECURE"])
+        self.assertTrue(app.config["REMEMBER_COOKIE_SECURE"])
+        self.assertTrue(app.config["SESSION_COOKIE_HTTPONLY"])
+        self.assertTrue(app.config["REMEMBER_COOKIE_HTTPONLY"])
+
+    def test_monthly_revenue_expression_compiles_for_supported_dialects(self):
+        cases = (
+            ("sqlite", sqlite.dialect(), "strftime"),
+            ("postgresql", postgresql.dialect(), "to_char"),
+            ("mysql", mysql.dialect(), "date_format"),
+        )
+        for dialect_name, dialect, expected_function in cases:
+            with self.subTest(dialect=dialect_name):
+                expression = _monthly_revenue_expression(dialect_name)
+                self.assertIn(
+                    expected_function, str(expression.compile(dialect=dialect))
+                )
+
+    def test_department_boolean_default_compiles_for_postgresql(self):
+        column_sql = str(
+            CreateColumn(Department.__table__.c.is_active).compile(
+                dialect=postgresql.dialect()
+            )
+        )
+        self.assertIn("BOOLEAN", column_sql.upper())
+        self.assertIn("DEFAULT true", column_sql)
 
     def test_booking_rejects_overlapping_doctor_slot(self):
         self.sign_in("patient@example.com", "patient-password-123")
@@ -1138,6 +1201,55 @@ class MediCareWorkflowTests(unittest.TestCase):
                 db.session.remove()
                 db.engine.dispose()
 
+    def test_department_migration_adds_boolean_column_to_legacy_sqlite(self):
+        with tempfile.TemporaryDirectory(dir=self.app.instance_path) as temp_dir:
+            relative_dir = os.path.relpath(temp_dir, self.app.instance_path).replace(
+                "\\", "/"
+            )
+            database_path = Path(temp_dir) / "legacy-departments.db"
+            connection = sqlite3.connect(database_path)
+            connection.execute(
+                "CREATE TABLE department ("
+                "id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL, "
+                "description VARCHAR(500))"
+            )
+            connection.execute(
+                "INSERT INTO department (id, name, description) "
+                "VALUES (9, 'Existing Department', 'Preserve this department')"
+            )
+            connection.commit()
+            connection.close()
+
+            migration_app = create_app(
+                {
+                    "TESTING": True,
+                    "SQLALCHEMY_DATABASE_URI": (
+                        f"sqlite:///{relative_dir}/legacy-departments.db"
+                    ),
+                    "SECRET_KEY": "department-migration-test-key",
+                }
+            )
+            runner = migration_app.test_cli_runner()
+            first = runner.invoke(args=["migrate-departments"])
+            second = runner.invoke(args=["migrate-departments"])
+            self.assertEqual(first.exit_code, 0, first.output)
+            self.assertEqual(second.exit_code, 0, second.output)
+
+            with migration_app.app_context():
+                department = Department.query.filter_by(
+                    name="Existing Department"
+                ).one()
+                self.assertTrue(department.is_active)
+                self.assertEqual(
+                    department.description, "Preserve this department"
+                )
+                db.session.add(Department(name="existing department"))
+                with self.assertRaises(IntegrityError):
+                    db.session.commit()
+                db.session.rollback()
+                db.session.remove()
+                db.engine.dispose()
+
     def test_sqlite_backup_restore_and_integrity_commands_preserve_records(self):
         with tempfile.TemporaryDirectory(dir=self.app.instance_path) as temp_dir:
             relative_dir = os.path.relpath(temp_dir, self.app.instance_path).replace(
@@ -1212,6 +1324,38 @@ class MediCareWorkflowTests(unittest.TestCase):
                 with local_app.app_context():
                     db.session.remove()
                     db.engine.dispose()
+
+    def test_sqlite_backup_commands_reject_postgresql_cleanly(self):
+        pg_app = create_app(
+            {
+                "TESTING": True,
+                "SQLALCHEMY_DATABASE_URI": (
+                    "postgresql+psycopg://user:password@localhost/medicare"
+                ),
+                "SECRET_KEY": "backup-postgres-test-key",
+            }
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backup_path = Path(temp_dir) / "backup.db"
+            backup_path.write_bytes(b"not used by PostgreSQL")
+            runner = pg_app.test_cli_runner()
+            results = (
+                runner.invoke(args=["backup-db"]),
+                runner.invoke(args=["verify-db"]),
+                runner.invoke(
+                    args=[
+                        "restore-db",
+                        str(backup_path),
+                        "--destination",
+                        str(Path(temp_dir) / "restored.db"),
+                    ]
+                ),
+            )
+            for result in results:
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("SQLite-only", result.output)
+        with pg_app.app_context():
+            db.engine.dispose()
 
     def test_admin_reports_use_date_range_and_recorded_revenue(self):
         start_date = date.today() - timedelta(days=40)
